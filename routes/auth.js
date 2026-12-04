@@ -14,6 +14,95 @@ const {
 const { authenticateToken, authorizeRoles } = require("../middleware/auth");
 
 const ALLOWED_ROLES = ["student", "admin", "instructor"];
+const DEFAULT_FRONTEND_URL =
+  process.env.FRONTEND_URL || "https://edusphere-frontend-two.vercel.app";
+
+/**
+ * Resolve the originating frontend base URL from request headers
+ */
+function resolveClientBaseUrl(req) {
+  const origin = req.headers.origin || req.headers.referer;
+  if (origin) {
+    try {
+      const parsed = new URL(origin);
+      return `${parsed.protocol}//${parsed.host}`;
+    } catch (_) {
+      return origin.replace(/\/$/, "");
+    }
+  }
+  return DEFAULT_FRONTEND_URL.replace(/\/$/, "");
+}
+
+/**
+ * Send email via direct SMTP or Vercel HTTPS bridge (for cloud hosts that block SMTP ports)
+ */
+async function sendEmailWithFallback({ to, subject, html, clientBaseUrl }) {
+  const sender = `"EduSphere Learning" <${
+    process.env.EMAIL_USER || "hemanshibhayani05@gmail.com"
+  }>`;
+  const bridgeOrigin =
+    clientBaseUrl && clientBaseUrl.includes(".vercel.app")
+      ? clientBaseUrl
+      : "https://edusphere-frontend-two.vercel.app";
+
+  const sendViaSmtp = async () => {
+    await transporter.sendMail({ from: sender, to, subject, html });
+  };
+
+  const sendViaVercelBridge = async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(`${bridgeOrigin}/api/send-email`, {
+        method: "POST",
+        signal: controller.signal,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ to, subject, html }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.message || "Vercel bridge failed");
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // On Render, SMTP ports are firewalled, so try the HTTPS bridge first
+  if (process.env.RENDER === "true") {
+    try {
+      await sendViaVercelBridge();
+      console.log(`✅ Email dispatched via Vercel HTTPS to: ${to}`);
+      return true;
+    } catch (bridgeErr) {
+      console.warn("⚠️ Vercel bridge failed, trying SMTP:", bridgeErr.message);
+      try {
+        await sendViaSmtp();
+        console.log(`✅ Email dispatched via SMTP to: ${to}`);
+        return true;
+      } catch (smtpErr) {
+        console.warn("⚠️ SMTP failed:", smtpErr.message);
+        return false;
+      }
+    }
+  }
+
+  try {
+    await sendViaSmtp();
+    console.log(`✅ Email dispatched via SMTP to: ${to}`);
+    return true;
+  } catch (smtpErr) {
+    console.warn("⚠️ Direct SMTP failed, attempting Vercel HTTPS bridge:", smtpErr.message);
+    try {
+      await sendViaVercelBridge();
+      console.log(`✅ Email dispatched via Vercel HTTPS to: ${to}`);
+      return true;
+    } catch (bridgeErr) {
+      console.warn("⚠️ Vercel HTTPS email bridge failed:", bridgeErr.message);
+      return false;
+    }
+  }
+}
 
 /**
  * Helper to blacklist a token in MongoDB with TTL auto-cleanup
@@ -91,6 +180,111 @@ router.post("/register", async (req, res) => {
       `✅ New user registered in MongoDB: ${newUser.name} (${newUser.email}) [Role: ${newUser.role}]`
     );
 
+    // Send welcome/registration confirmation email to Student or Instructor
+    let emailSent = false;
+    const clientBaseUrl = resolveClientBaseUrl(req);
+    if (normalizedRole === "student" || normalizedRole === "instructor") {
+      const formattedRole = normalizedRole === "instructor" ? "Instructor" : "Student";
+      const loginUrl = `${clientBaseUrl}/login`;
+      const registeredAt = new Date().toLocaleString("en-IN", {
+        dateStyle: "medium",
+        timeStyle: "short",
+      });
+      const isInstructor = normalizedRole === "instructor";
+      const welcomeHtml = `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0">
+          <title>Welcome to EduSphere</title>
+        </head>
+        <body style="margin: 0; padding: 0; background-color: #f3f4f6; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">
+          <table width="100%" cellpadding="0" cellspacing="0" style="background-color: #f3f4f6; padding: 36px 10px;">
+            <tr>
+              <td align="center">
+                <table width="100%" cellpadding="0" cellspacing="0" style="max-width: 580px; background-color: #ffffff; border-radius: 16px; overflow: hidden; box-shadow: 0 10px 25px rgba(0,0,0,0.08); border: 1px solid #e5e7eb;">
+                  <tr>
+                    <td style="background: linear-gradient(135deg, ${isInstructor ? "#059669 0%, #0d9488 100%" : "#4f46e5 0%, #6366f1 100%"}); padding: 32px 30px; text-align: center;">
+                      <div style="background: rgba(255,255,255,0.2); width: 58px; height: 58px; line-height: 58px; border-radius: 50%; margin: 0 auto 12px; font-size: 28px; color: #ffffff;">
+                        ${isInstructor ? "🏆" : "🎓"}
+                      </div>
+                      <h1 style="margin: 0; color: #ffffff; font-size: 23px; font-weight: 700; letter-spacing: -0.4px;">
+                        Welcome to EduSphere!
+                      </h1>
+                      <p style="margin: 6px 0 0; color: #e0e7ff; font-size: 13.5px;">
+                        ${formattedRole} Account Registration Confirmed
+                      </p>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="padding: 30px 28px 24px;">
+                      <p style="margin: 0 0 14px; font-size: 16px; color: #1f2937;">
+                        Hello <strong>${newUser.name}</strong>,
+                      </p>
+                      <p style="margin: 0 0 20px; font-size: 14.5px; color: #4b5563; line-height: 1.6;">
+                        ${isInstructor
+                          ? "Thank you for joining <strong>EduSphere</strong> as an Instructor! Your faculty account has been successfully created and you can now build courses, manage learners, and track earnings."
+                          : "Thank you for registering with <strong>EduSphere</strong>! Your student account is ready, and you can start exploring courses, learning at your own pace, and earning certificates."}
+                      </p>
+                      <table width="100%" cellpadding="0" cellspacing="0" style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 18px; margin-bottom: 24px; font-size: 13.5px;">
+                        <tr>
+                          <td style="color: #64748b; padding: 6px 0;">Full Name:</td>
+                          <td style="text-align: right; font-weight: 600; color: #1e293b; padding: 6px 0;">${newUser.name}</td>
+                        </tr>
+                        <tr>
+                          <td style="color: #64748b; padding: 6px 0;">Registered Email:</td>
+                          <td style="text-align: right; font-weight: 600; color: #1e293b; padding: 6px 0;">${newUser.email}</td>
+                        </tr>
+                        <tr>
+                          <td style="color: #64748b; padding: 6px 0;">Account Role:</td>
+                          <td style="text-align: right; font-weight: 700; color: ${isInstructor ? "#059669" : "#4f46e5"}; padding: 6px 0;">${formattedRole}</td>
+                        </tr>
+                        ${isInstructor && newUser.department ? `
+                        <tr>
+                          <td style="color: #64748b; padding: 6px 0;">Department:</td>
+                          <td style="text-align: right; font-weight: 600; color: #1e293b; padding: 6px 0;">${newUser.department}</td>
+                        </tr>` : ""}
+                        <tr>
+                          <td style="color: #64748b; padding: 6px 0;">Registered On:</td>
+                          <td style="text-align: right; color: #334155; padding: 6px 0;">${registeredAt}</td>
+                        </tr>
+                      </table>
+                      <table width="100%" cellpadding="0" cellspacing="0" style="margin: 24px 0;">
+                        <tr>
+                          <td align="center">
+                            <a href="${loginUrl}" target="_blank" style="display: inline-block; background: ${isInstructor ? "#059669" : "#4f46e5"}; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 15px; padding: 13px 32px; border-radius: 10px;">
+                              Go to EduSphere Login →
+                            </a>
+                          </td>
+                        </tr>
+                      </table>
+                      <p style="margin: 0; font-size: 12.5px; color: #94a3b8; text-align: center; line-height: 1.5;">
+                        If you did not create this account, please ignore this email or contact support.
+                      </p>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="background-color: #f8fafc; border-top: 1px solid #e2e8f0; padding: 16px 24px; text-align: center; font-size: 12px; color: #94a3b8;">
+                      © ${new Date().getFullYear()} EduSphere Learning Platform. Automated registration confirmation sent to ${newUser.email}.
+                    </td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+          </table>
+        </body>
+        </html>
+      `;
+
+      emailSent = await sendEmailWithFallback({
+        to: newUser.email,
+        subject: `🎉 Welcome to EduSphere - ${formattedRole} Account Created!`,
+        html: welcomeHtml,
+        clientBaseUrl,
+      });
+    }
+
     // Generate JWT tokens: Access Token (15 mins) & Refresh Token (7 days)
     const accessToken = generateAccessToken(newUser);
     const refreshToken = generateRefreshToken(newUser);
@@ -100,6 +294,7 @@ router.post("/register", async (req, res) => {
 
     res.status(201).json({
       success: true,
+      emailSent,
       message: "Account created successfully with JWT session.",
       user: newUser.toJSON(),
       tokenType: "Bearer",
@@ -674,16 +869,7 @@ router.post("/forgot-password", async (req, res) => {
     await user.save({ validateBeforeSave: false });
 
     // Determine client frontend URL
-    const origin = req.headers.origin || req.headers.referer;
-    let clientBaseUrl = process.env.FRONTEND_URL || "https://edusphere-frontend-two.vercel.app";
-    if (origin) {
-      try {
-        const parsed = new URL(origin);
-        clientBaseUrl = `${parsed.protocol}//${parsed.host}`;
-      } catch (_) {
-        clientBaseUrl = origin.replace(/\/$/, "");
-      }
-    }
+    const clientBaseUrl = resolveClientBaseUrl(req);
 
     const resetUrl = `${clientBaseUrl}/reset-password/${resetToken}`;
     const formattedRole = user.role.charAt(0).toUpperCase() + user.role.slice(1);
@@ -788,41 +974,16 @@ router.post("/forgot-password", async (req, res) => {
       `;
 
     // Send reset email via Nodemailer or Vercel HTTPS bridge
-    let emailSent = false;
-    try {
-      await transporter.sendMail({
-        from: `"EduSphere Security" <${process.env.EMAIL_USER || "hemanshibhayani05@gmail.com"}>`,
-        to: user.email,
-        subject: `🔑 Reset Your EduSphere Password (${formattedRole} Account)`,
-        html: emailHtml,
-      });
-      emailSent = true;
-      console.log(`✅ Password reset link emailed via direct SMTP to: ${user.email}`);
-    } catch (mailErr) {
-      console.warn("⚠️ Direct SMTP failed, attempting Vercel HTTPS email bridge:", mailErr.message);
-      try {
-        const bridgeUrl = `${clientBaseUrl}/api/send-email`;
-        const bRes = await fetch(bridgeUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            to: user.email,
-            subject: `🔑 Reset Your EduSphere Password (${formattedRole} Account)`,
-            html: emailHtml,
-          }),
-        });
-        const bData = await bRes.json();
-        if (bRes.ok && bData.success) {
-          emailSent = true;
-          console.log(`✅ Password reset email dispatched via Vercel HTTPS to: ${user.email}`);
-        }
-      } catch (bErr) {
-        console.warn("⚠️ Vercel HTTPS email bridge failed:", bErr.message);
-      }
-    }
+    const emailSent = await sendEmailWithFallback({
+      to: user.email,
+      subject: `🔑 Reset Your EduSphere Password (${formattedRole} Account)`,
+      html: emailHtml,
+      clientBaseUrl,
+    });
 
     res.json({
       success: true,
+      emailSent,
       message: emailSent
         ? `A password reset link has been sent to ${user.email}. Please check your inbox and spam folder.`
         : `Password reset link generated for ${user.email}.`,
